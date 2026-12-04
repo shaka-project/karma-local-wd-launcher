@@ -15,9 +15,11 @@
  * Supports Chrome, Firefox, and Safari.
  */
 
+const {execFileSync, spawn} = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const {pathToFileURL} = require('url');
 const wd = require('wd');
 const which = require('which');
 const _ = require('lodash');
@@ -61,7 +63,8 @@ function mergeOptions(base, custom) {
 //  - getDriverArgs(port): take port as string, return driver command arguments
 // Subclasses may define this static member:
 //  - prepareSession(spec, log): called before each WebDriver session starts
-//    with a copy of the session's spec.  Returns {spec, cleanup}, where spec
+//    with a copy of the session's spec.  Returns (a Promise resolving to)
+//    {spec, cleanup}, where spec
 //    is the spec to use for this session, and cleanup() is called once the
 //    session and the browser have been closed.
 const LocalWebDriverBase = function(baseBrowserDecorator, args, logger) {
@@ -124,7 +127,7 @@ const LocalWebDriverBase = function(baseBrowserDecorator, args, logger) {
     let spec = this.spec;
     const prepareSession = this.constructor.prepareSession;
     if (prepareSession) {
-      const session = prepareSession(_.cloneDeep(this.spec), log);
+      const session = await prepareSession(_.cloneDeep(this.spec), log);
       spec = session.spec;
       this.sessionCleanup_ = session.cleanup;
     }
@@ -455,14 +458,47 @@ if (operaBinary) {
   };
 }
 
+// OperaDriver releases often lag behind Opera releases, and the driver refuses
+// to start a browser with a different major version.  Since installers always
+// give us the latest Opera, skip that check rather than fail every session
+// until a matching driver is released.
+function getOperaDriverArgs(port) {
+  return ['--port=' + port, '--disable-build-check'];
+}
+
 // Unlike Chrome and Edge, Opera does not ship the Widevine CDM.  Its component
 // updater downloads the CDM into the user profile some seconds after startup.
 // The driver gives every session a new, empty profile, so the CDM would always
 // be missing when the tests check for DRM support.  To avoid that, give every
 // session a new profile that already contains the CDM, taken from our cache or
 // from the user's own Opera profile, and cache the one in the session's
-// profile when the session ends, so the next session can use it.
+// profile when the session ends, so the next session can use it.  If there is
+// no CDM anywhere (for example, on a CI machine where Opera was just
+// installed), run Opera once on the new profile to download it.
 const OPERA_WIDEVINE_CACHE = path.join(DRIVER_CACHE, 'opera-widevine-cdm');
+
+// How long to wait for Opera to download the Widevine CDM.  Karma gives up on
+// a browser that does not connect within its capture timeout (one minute by
+// default), so this must leave time for the session itself to start.
+const OPERA_WIDEVINE_DOWNLOAD_TIMEOUT_SECONDS = 40;
+
+// Opera only downloads the CDM when a page asks for Widevine, so open a page
+// that keeps asking until it gets it.  A file: URL is a secure context, which
+// EME requires.
+const OPERA_WIDEVINE_PAGE = `<!DOCTYPE html>
+<script>
+function request() {
+  navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+    initDataTypes: ['cenc'],
+    videoCapabilities: [{contentType: 'video/mp4; codecs="avc1.42E01E"'}],
+  }]).catch(() => setTimeout(request, 1000));
+}
+request();
+</script>
+`;
+
+// How long to wait for Opera to exit after downloading the CDM.
+const OPERA_EXIT_TIMEOUT_SECONDS = 15;
 
 const OPERA_PROFILE_DIRS = {
   darwin: [
@@ -480,17 +516,116 @@ const OPERA_PROFILE_DIRS = {
   ],
 };
 
+// A Snap package has a private /tmp, so a profile created in the system's
+// temporary folder would not be the one Opera uses, and the driver would not
+// find the DevToolsActivePort file Opera writes into it.  The Snap's "common"
+// folder is visible to both.
+function getOperaProfileParent() {
+  if (operaBinary && operaBinary.startsWith('/snap/')) {
+    const snapCommon = path.join(os.homedir(), 'snap', 'opera', 'common');
+    fs.mkdirSync(snapCommon, {recursive: true});
+    return snapCommon;
+  }
+  return os.tmpdir();
+}
+
+// True if the folder holds an installed CDM: a version folder with a manifest.
 function hasWidevineCdm(dir) {
   try {
-    return fs.readdirSync(dir).length > 0;
+    return fs.readdirSync(dir).some((version) =>
+      fs.existsSync(path.join(dir, version, 'manifest.json')));
   } catch (error) {
     return false;
   }
 }
 
-function prepareOperaSession(spec, log) {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'karma-opera-'));
+// Returns the IDs of the processes whose command line contains the given text.
+function findProcesses(text) {
+  try {
+    if (os.platform() == 'win32') {
+      const output = execFileSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        'Get-CimInstance Win32_Process | ' +
+        'Where-Object { $_.CommandLine -and ' +
+        '$_.CommandLine.Contains($env:KARMA_OPERA_PROFILE) } | ' +
+        'ForEach-Object { $_.ProcessId }',
+      ], {env: {...process.env, KARMA_OPERA_PROFILE: text}});
+      return output.toString().split(/\s+/).filter(Boolean).map(Number);
+    }
+    const output = execFileSync('pgrep', ['-f', '--', text]);
+    return output.toString().split(/\s+/).filter(Boolean).map(Number);
+  } catch (error) {
+    // pgrep exits with an error when nothing matches.
+    return [];
+  }
+}
+
+// Stops every process using the given profile.  The command we run may only
+// launch the real browser and exit (as Opera does on Windows), so find the
+// processes by their command line rather than by the PID we started.
+async function stopOperaProcesses(profile, log) {
+  const deadline = Date.now() + OPERA_EXIT_TIMEOUT_SECONDS * 1000;
+  let signal = 'SIGTERM';
+  while (Date.now() < deadline) {
+    const pids = findProcesses(profile);
+    if (!pids.length) {
+      return;
+    }
+    for (const pid of pids) {
+      try {
+        process.kill(pid, signal);
+      } catch (error) {}
+    }
+    await delay(1);
+    // Ask nicely once, then insist.
+    signal = 'SIGKILL';
+  }
+  log.warn('Opera did not exit after downloading the Widevine CDM');
+}
+
+// Runs Opera on the profile until its component updater has installed the
+// Widevine CDM there, or until we give up.
+async function downloadOperaWidevineCdm(profile, args, log) {
+  if (!operaBinary) {
+    return;
+  }
+
+  log.info('Running Opera once to download the Widevine CDM...');
   const profileCdm = path.join(profile, 'WidevineCdm');
+  const page = path.join(profile, 'karma-widevine.html');
+  fs.writeFileSync(page, OPERA_WIDEVINE_PAGE);
+  const opera = spawn(operaBinary, args.concat([
+    '--user-data-dir=' + profile,
+    '--no-first-run',
+    '--no-default-browser-check',
+    pathToFileURL(page).href,
+  ]), {stdio: 'ignore'});
+  opera.on('error', (error) => {
+    log.warn('Failed to run Opera:', error);
+  });
+
+  const deadline = Date.now() + OPERA_WIDEVINE_DOWNLOAD_TIMEOUT_SECONDS * 1000;
+  while (Date.now() < deadline && !hasWidevineCdm(profileCdm)) {
+    await delay(1);
+  }
+
+  if (hasWidevineCdm(profileCdm)) {
+    log.info('Opera downloaded the Widevine CDM');
+  } else {
+    log.warn('Opera did not download the Widevine CDM in time');
+  }
+
+  await stopOperaProcesses(profile, log);
+  fs.rmSync(page, {force: true});
+}
+
+async function prepareOperaSession(spec, log) {
+  const profile = fs.mkdtempSync(
+      path.join(getOperaProfileParent(), 'karma-opera-'));
+  const profileCdm = path.join(profile, 'WidevineCdm');
+
+  spec['goog:chromeOptions'] = spec['goog:chromeOptions'] || {};
+  const args = spec['goog:chromeOptions'].args || [];
 
   const sources = [OPERA_WIDEVINE_CACHE].concat(
       (OPERA_PROFILE_DIRS[os.platform()] || []).map(
@@ -503,12 +638,11 @@ function prepareOperaSession(spec, log) {
     } catch (error) {
       log.warn('Failed to copy the Widevine CDM:', error);
     }
+  } else {
+    await downloadOperaWidevineCdm(profile, args, log);
   }
 
-  spec['goog:chromeOptions'] = spec['goog:chromeOptions'] || {};
-  spec['goog:chromeOptions'].args =
-      (spec['goog:chromeOptions'].args || []).concat(
-          ['--user-data-dir=' + profile]);
+  spec['goog:chromeOptions'].args = args.concat(['--user-data-dir=' + profile]);
 
   const cleanup = () => {
     // Cache the CDM this session ended with, which Opera may have downloaded
@@ -534,14 +668,14 @@ function prepareOperaSession(spec, log) {
 const LocalWebDriverOpera = generateSubclass(
     'Opera', 'Opera',
     'operadriver',
-    (port) => ['--port=' + port],
+    getOperaDriverArgs,
     operaOptions);
 LocalWebDriverOpera.prepareSession = prepareOperaSession;
 
 const LocalWebDriverOperaHeadless = generateSubclass(
     'Opera', 'OperaHeadless',
     'operadriver',
-    (port) => ['--port=' + port],
+    getOperaDriverArgs,
     mergeOptions(operaOptions, {
       'goog:chromeOptions': {
         args: [
