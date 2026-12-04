@@ -59,6 +59,11 @@ function mergeOptions(base, custom) {
 //  - LAUNCHER_NAME: launcher name as presented to Karma
 //  - EXTRA_WEBDRIVER_SPECS: an object containing any extra WebDriver specs
 //  - getDriverArgs(port): take port as string, return driver command arguments
+// Subclasses may define this static member:
+//  - prepareSession(spec, log): called before each WebDriver session starts
+//    with a copy of the session's spec.  Returns {spec, cleanup}, where spec
+//    is the spec to use for this session, and cleanup() is called once the
+//    session and the browser have been closed.
 const LocalWebDriverBase = function(baseBrowserDecorator, args, logger) {
   baseBrowserDecorator(this);
 
@@ -110,10 +115,21 @@ const LocalWebDriverBase = function(baseBrowserDecorator, args, logger) {
     log.debug('[http] ' + meth + ' ' + path + ' ' + (data || ''));
   });
 
+  // Cleanup for the current session, from the subclass's prepareSession().
+  this.sessionCleanup_ = null;
+
   this.on('start', async (url) => {
     await delay(WEBDRIVER_STARTUP_DELAY_SECONDS);
 
-    this.browser.init(this.spec, (error) => {
+    let spec = this.spec;
+    const prepareSession = this.constructor.prepareSession;
+    if (prepareSession) {
+      const session = prepareSession(_.cloneDeep(this.spec), log);
+      spec = session.spec;
+      this.sessionCleanup_ = session.cleanup;
+    }
+
+    this.browser.init(spec, (error) => {
       if (error) {
         log.error(`Could not connect to ${this.browserName} WebDriver`);
         log.error(error);
@@ -210,6 +226,16 @@ const LocalWebDriverBase = function(baseBrowserDecorator, args, logger) {
         delay(CLOSE_WEBDRIVER_SESSION_TIMEOUT_SECONDS),
         new Promise(resolve => this.browser.quit(resolve)),
       ]);
+    }
+
+    if (this.sessionCleanup_) {
+      const cleanup = this.sessionCleanup_;
+      this.sessionCleanup_ = null;
+      try {
+        cleanup();
+      } catch (error) {
+        log.warn('Failed to clean up the session:', error);
+      }
     }
 
     // Now that the driver connection and browser are closed (or have timed
@@ -429,11 +455,88 @@ if (operaBinary) {
   };
 }
 
+// Unlike Chrome and Edge, Opera does not ship the Widevine CDM.  Its component
+// updater downloads the CDM into the user profile some seconds after startup.
+// The driver gives every session a new, empty profile, so the CDM would always
+// be missing when the tests check for DRM support.  To avoid that, give every
+// session a new profile that already contains the CDM, taken from our cache or
+// from the user's own Opera profile, and cache the one in the session's
+// profile when the session ends, so the next session can use it.
+const OPERA_WIDEVINE_CACHE = path.join(DRIVER_CACHE, 'opera-widevine-cdm');
+
+const OPERA_PROFILE_DIRS = {
+  darwin: [
+    path.join(os.homedir(),
+        'Library', 'Application Support', 'com.operasoftware.Opera'),
+  ],
+  win32: [
+    path.join(process.env.APPDATA || '', 'Opera Software', 'Opera Stable'),
+  ],
+  linux: [
+    path.join(os.homedir(), '.config', 'opera'),
+    path.join(os.homedir(), 'snap', 'opera', 'current', '.config', 'opera'),
+    path.join(os.homedir(), '.var', 'app', 'com.opera.Opera', 'config',
+        'opera'),
+  ],
+};
+
+function hasWidevineCdm(dir) {
+  try {
+    return fs.readdirSync(dir).length > 0;
+  } catch (error) {
+    return false;
+  }
+}
+
+function prepareOperaSession(spec, log) {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'karma-opera-'));
+  const profileCdm = path.join(profile, 'WidevineCdm');
+
+  const sources = [OPERA_WIDEVINE_CACHE].concat(
+      (OPERA_PROFILE_DIRS[os.platform()] || []).map(
+          (dir) => path.join(dir, 'WidevineCdm')));
+  const source = sources.find(hasWidevineCdm);
+  if (source) {
+    log.debug('Copying the Widevine CDM from', source);
+    try {
+      fs.cpSync(source, profileCdm, {recursive: true});
+    } catch (error) {
+      log.warn('Failed to copy the Widevine CDM:', error);
+    }
+  }
+
+  spec['goog:chromeOptions'] = spec['goog:chromeOptions'] || {};
+  spec['goog:chromeOptions'].args =
+      (spec['goog:chromeOptions'].args || []).concat(
+          ['--user-data-dir=' + profile]);
+
+  const cleanup = () => {
+    // Cache the CDM this session ended with, which Opera may have downloaded
+    // or updated during the session.  Copy it next to the cache first, so
+    // the cache is never left half-written.
+    if (hasWidevineCdm(profileCdm)) {
+      const staging = OPERA_WIDEVINE_CACHE + '.tmp';
+      try {
+        fs.rmSync(staging, {recursive: true, force: true});
+        fs.cpSync(profileCdm, staging, {recursive: true});
+        fs.rmSync(OPERA_WIDEVINE_CACHE, {recursive: true, force: true});
+        fs.renameSync(staging, OPERA_WIDEVINE_CACHE);
+      } catch (error) {
+        log.warn('Failed to cache the Widevine CDM:', error);
+      }
+    }
+    fs.rmSync(profile, {recursive: true, force: true});
+  };
+
+  return {spec, cleanup};
+}
+
 const LocalWebDriverOpera = generateSubclass(
     'Opera', 'Opera',
     'operadriver',
     (port) => ['--port=' + port],
     operaOptions);
+LocalWebDriverOpera.prepareSession = prepareOperaSession;
 
 const LocalWebDriverOperaHeadless = generateSubclass(
     'Opera', 'OperaHeadless',
@@ -449,6 +552,7 @@ const LocalWebDriverOperaHeadless = generateSubclass(
         ],
       },
     }));
+LocalWebDriverOperaHeadless.prepareSession = prepareOperaSession;
 
 const LocalWebDriverSafari = generateSafariDriver('Safari');
 
