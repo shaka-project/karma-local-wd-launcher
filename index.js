@@ -59,6 +59,11 @@ function mergeOptions(base, custom) {
 //  - LAUNCHER_NAME: launcher name as presented to Karma
 //  - EXTRA_WEBDRIVER_SPECS: an object containing any extra WebDriver specs
 //  - getDriverArgs(port): take port as string, return driver command arguments
+// Subclasses may define this static member:
+//  - prepareSession(spec, log): called before each WebDriver session starts
+//    with a copy of the session's spec.  Returns (a Promise resolving to)
+//    {spec, cleanup}, where spec is the spec to use for this session, and
+//    cleanup() is called once the session and the browser have been closed.
 const LocalWebDriverBase = function(baseBrowserDecorator, args, logger) {
   baseBrowserDecorator(this);
 
@@ -110,10 +115,21 @@ const LocalWebDriverBase = function(baseBrowserDecorator, args, logger) {
     log.debug('[http] ' + meth + ' ' + path + ' ' + (data || ''));
   });
 
+  // Cleanup for the current session, from the subclass's prepareSession().
+  this.sessionCleanup_ = null;
+
   this.on('start', async (url) => {
     await delay(WEBDRIVER_STARTUP_DELAY_SECONDS);
 
-    this.browser.init(this.spec, (error) => {
+    let spec = this.spec;
+    const prepareSession = this.constructor.prepareSession;
+    if (prepareSession) {
+      const session = await prepareSession(_.cloneDeep(this.spec), log);
+      spec = session.spec;
+      this.sessionCleanup_ = session.cleanup;
+    }
+
+    this.browser.init(spec, (error) => {
       if (error) {
         log.error(`Could not connect to ${this.browserName} WebDriver`);
         log.error(error);
@@ -210,6 +226,16 @@ const LocalWebDriverBase = function(baseBrowserDecorator, args, logger) {
         delay(CLOSE_WEBDRIVER_SESSION_TIMEOUT_SECONDS),
         new Promise(resolve => this.browser.quit(resolve)),
       ]);
+    }
+
+    if (this.sessionCleanup_) {
+      const cleanup = this.sessionCleanup_;
+      this.sessionCleanup_ = null;
+      try {
+        cleanup();
+      } catch (error) {
+        log.warn('Failed to clean up the session:', error);
+      }
     }
 
     // Now that the driver connection and browser are closed (or have timed
@@ -429,11 +455,38 @@ if (operaBinary) {
   };
 }
 
+// A Snap package has a private /tmp.  The driver creates the session's
+// profile in the system's temporary folder, so Opera would not use that
+// profile, and the driver would never find the DevToolsActivePort file Opera
+// writes into it: the session would never start.  Give a Snap a profile in
+// its "common" folder instead, which both of them can see.
+function prepareOperaSession(spec, log) {
+  if (!operaBinary || !operaBinary.startsWith('/snap/')) {
+    return {spec, cleanup: () => {}};
+  }
+
+  const parent = path.join(os.homedir(), 'snap', 'opera', 'common');
+  fs.mkdirSync(parent, {recursive: true});
+  const profile = fs.mkdtempSync(path.join(parent, 'karma-opera-'));
+  log.debug('Using the Snap profile', profile);
+
+  spec['goog:chromeOptions'] = spec['goog:chromeOptions'] || {};
+  spec['goog:chromeOptions'].args =
+      (spec['goog:chromeOptions'].args || []).concat(
+          ['--user-data-dir=' + profile]);
+
+  const cleanup = () => {
+    fs.rmSync(profile, {recursive: true, force: true});
+  };
+  return {spec, cleanup};
+}
+
 const LocalWebDriverOpera = generateSubclass(
     'Opera', 'Opera',
     'operadriver',
     (port) => ['--port=' + port],
     operaOptions);
+LocalWebDriverOpera.prepareSession = prepareOperaSession;
 
 const LocalWebDriverOperaHeadless = generateSubclass(
     'Opera', 'OperaHeadless',
@@ -449,6 +502,7 @@ const LocalWebDriverOperaHeadless = generateSubclass(
         ],
       },
     }));
+LocalWebDriverOperaHeadless.prepareSession = prepareOperaSession;
 
 const LocalWebDriverSafari = generateSafariDriver('Safari');
 
