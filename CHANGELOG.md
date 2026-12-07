@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.1](https://github.com/shaka-project/karma-local-wd-launcher/compare/v1.9.0...v1.9.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* Start Opera when it is a Snap package ([#136](https://github.com/shaka-project/karma-local-wd-launcher/issues/136)) ([9ae41e0](https://github.com/shaka-project/karma-local-wd-launcher/commit/9ae41e0052e7062958a1ab1a39960006c284e38f))
+
 ## [1.9.0](https://github.com/shaka-project/karma-local-wd-launcher/compare/v1.8.3...v1.9.0) (2026-08-05)
 
 
